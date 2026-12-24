@@ -43,7 +43,12 @@ type Options struct {
 	// defaults. Zero means "use the usi package default".
 	HandshakeTimeout time.Duration
 	ReadyTimeout     time.Duration
+	// StopAfterGame, if non-nil, lets the UI request a gentle stop after
+	// any ongoing game finishes (or immediately if between games).
+	StopAfterGame *StopController
 }
+
+var errStopAfterGame = errors.New("bridge: stop after game requested")
 
 // Run is the main entry point. It blocks until the configured number of
 // games complete, the context is cancelled, or an unrecoverable error
@@ -86,6 +91,10 @@ func Run(ctx context.Context, opts Options) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if opts.StopAfterGame.Requested() {
+			opts.UI.LogLine("info", "stopping gently as requested")
+			return nil
+		}
 		if !infinite && remaining <= 0 {
 			return nil
 		}
@@ -96,6 +105,12 @@ func Run(ctx context.Context, opts Options) error {
 		played, err := runOneSession(ctx, opts, &engine, budget, &gameCount)
 		if !infinite {
 			remaining -= played
+		}
+		if opts.StopAfterGame.Requested() {
+			if err != nil {
+				opts.Logger.Warn("session ended while stopping gently: %v", err)
+			}
+			return nil
 		}
 		if err != nil {
 			opts.Logger.Warn("session error: %v", err)
@@ -110,11 +125,23 @@ func Run(ctx context.Context, opts Options) error {
 			// A post-game disconnect is normal on v121 tournament servers;
 			// demote the user-visible message and just announce the retry.
 			opts.UI.LogLine("info",
-				fmt.Sprintf("reconnecting in %v (press q to quit)", opts.LoginRetryDelay))
-			select {
-			case <-time.After(opts.LoginRetryDelay):
-			case <-ctx.Done():
-				return ctx.Err()
+				fmt.Sprintf("reconnecting in %v (press x to stop, q to quit)", opts.LoginRetryDelay))
+			reconnecting := true
+			retryTimer := time.NewTimer(opts.LoginRetryDelay)
+			for reconnecting {
+				select {
+				case <-retryTimer.C:
+					reconnecting = false
+				case <-opts.StopAfterGame.Notify():
+					if opts.StopAfterGame.Requested() {
+						retryTimer.Stop()
+						opts.UI.LogLine("info", "stopping gently as requested")
+						return nil
+					}
+				case <-ctx.Done():
+					retryTimer.Stop()
+					return ctx.Err()
+				}
 			}
 			continue
 		}
@@ -156,6 +183,10 @@ func runOneSession(ctx context.Context, opts Options, enginePtr **usi.Engine, bu
 		if err := ctx.Err(); err != nil {
 			return played, err
 		}
+		if opts.StopAfterGame.Requested() {
+			opts.UI.LogLine("info", "stopping gently as requested — logging out")
+			break
+		}
 		if !infinite && played >= budget {
 			break
 		}
@@ -166,9 +197,18 @@ func runOneSession(ctx context.Context, opts Options, enginePtr **usi.Engine, bu
 		if played > 0 {
 			opts.UI.LogLine("info", "waiting for next game…")
 		}
-		summary, err := waitForGameSummary(ctx, client)
+		summary, err := waitForGameSummary(ctx, client, opts.StopAfterGame)
+		if errors.Is(err, errStopAfterGame) {
+			opts.UI.LogLine("info", "stopping gently as requested — logging out")
+			break
+		}
 		if err != nil {
 			return played, err
+		}
+		if opts.StopAfterGame.Requested() {
+			_ = client.Reject(summary.ID)
+			opts.UI.LogLine("info", "stopping gently as requested — declined new game and logging out")
+			break
 		}
 
 		res, err := playOneGame(ctx, opts, *enginePtr, client, summary, gameCount)
@@ -204,7 +244,7 @@ func runOneSession(ctx context.Context, opts Options, enginePtr **usi.Engine, bu
 		// blocks on the same session. Skip restart before the final game
 		// of a finite budget to avoid wasting the teardown+NN-load cost.
 		if cfg.RestartPlayerEveryGame {
-			last := !infinite && played >= budget
+			last := (!infinite && played >= budget) || opts.StopAfterGame.Requested()
 			if !last {
 				opts.UI.LogLine("info", "restarting engine (restartPlayerEveryGame=true)…")
 				newEngine, err := restartEngine(ctx, *enginePtr, cfg, opts.Logger, opts.HandshakeTimeout, opts.ReadyTimeout)
@@ -259,9 +299,13 @@ func restartEngine(ctx context.Context, old *usi.Engine, cfg *config.Config, log
 }
 
 // waitForGameSummary waits for LOGIN_OK (once) then EventGameSummary.
-// Intermediate events are forwarded to the log.
-func waitForGameSummary(ctx context.Context, client *csa.Client) (*csa.GameSummary, error) {
+// Intermediate events are forwarded to the log. Returns errStopAfterGame if
+// stopCtrl requests a gentle stop while idle between games.
+func waitForGameSummary(ctx context.Context, client *csa.Client, stopCtrl *StopController) (*csa.GameSummary, error) {
 	for {
+		if stopCtrl.Requested() {
+			return nil, errStopAfterGame
+		}
 		select {
 		case ev, ok := <-client.Events():
 			if !ok {
@@ -276,6 +320,10 @@ func waitForGameSummary(ctx context.Context, client *csa.Client) (*csa.GameSumma
 				return nil, ev.Err
 			case csa.EventClosed:
 				return nil, errors.New("csa closed before Game_Summary")
+			}
+		case <-stopCtrl.Notify():
+			if stopCtrl.Requested() {
+				return nil, errStopAfterGame
 			}
 		case <-ctx.Done():
 			return nil, ctx.Err()

@@ -95,15 +95,21 @@ func (t *TUI) drawTitleBar(w int) {
 	title := " shgterm "
 	t.model.mu.Lock()
 	confirming := t.model.ConfirmingQuit
+	stopAfterGame := t.model.StopAfterGame
+	finished := t.model.SessionFinished
 	t.model.mu.Unlock()
 	// Overlay the title onto the top border.
 	t.putText(2, 0, styleTitle, title)
-	hint := " q:quit  PgUp PgDn:log scroll "
-	if confirming {
-		hint = " quit? (y/N) "
-	}
+	hint := " x:stop after game  q:quit  PgUp/Dn:log "
 	style := styleCoord
-	if confirming {
+	switch {
+	case confirming:
+		hint = " quit? (y/N) "
+		style = styleConfirm
+	case finished:
+		hint = " q:quit  PgUp/Dn:log "
+	case stopAfterGame:
+		hint = " STOP AFTER GAME (x:cancel)  q:quit "
 		style = styleConfirm
 	}
 	if x := w - 2 - asciiLen(hint); x > 2+asciiLen(title)+2 {
@@ -151,13 +157,23 @@ func (t *TUI) gameStateLabel() string {
 		return "ended"
 	}
 	if t.model.EndedResult != "" {
+		base := t.model.EndedResult
 		if t.model.EndedSpecial != "" {
-			return t.model.EndedResult + " (" + t.model.EndedSpecial + ")"
+			base = t.model.EndedResult + " (" + t.model.EndedSpecial + ")"
 		}
-		return t.model.EndedResult
+		if t.model.StopAfterGame {
+			return base + " [stopping]"
+		}
+		return base
 	}
 	if t.model.Summary == nil {
+		if t.model.StopAfterGame {
+			return "stopping"
+		}
 		return "connecting"
+	}
+	if t.model.StopAfterGame {
+		return "playing [stop]"
 	}
 	return "playing"
 }
@@ -544,6 +560,10 @@ func (t *TUI) renderCompact(w, h int) {
 	}
 	if t.model.LastMoveCSA != "" {
 		t.putText(0, row, styleDefault, truncate("last="+t.model.LastMoveCSA, w))
+		row++
+	}
+	if t.model.StopAfterGame && !t.model.SessionFinished {
+		t.putText(0, row, styleLogWarn, truncate("STOP AFTER GAME (press x to cancel)", w))
 	}
 }
 

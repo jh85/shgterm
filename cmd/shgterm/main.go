@@ -143,10 +143,14 @@ func run() error {
 	}
 
 	// TUI mode: run bridge in goroutine; tui owns main goroutine.
+	stopCtrl := bridge.NewStopController()
+	opts.StopAfterGame = stopCtrl
+
 	t, err := tui.New(cancel, *ascii, *flip)
 	if err != nil {
 		return fmt.Errorf("tui: %w", err)
 	}
+	t.SetStopToggle(stopCtrl.Toggle)
 	opts.UI = t
 
 	bridgeErr := make(chan error, 1)

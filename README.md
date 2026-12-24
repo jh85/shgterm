@@ -39,3 +39,10 @@ To list configured servers:
 ```bash
 ./shgterm --list-servers config.yaml
 ```
+
+## Keybindings (TUI)
+
+- `x` — Toggle gentle stop after the current game (if idle between games, stops right away; press `x` again while a game is running to cancel).
+- `q` — Quit (asks for `y/N` confirmation).
+- `Ctrl-C` — Immediate quit.
+- `PgUp` / `PgDn` / `Up` / `Down` / `Home` / `End` — Scroll the log pane.

@@ -153,3 +153,82 @@ func TestRenderCompactBelowMinSize(t *testing.T) {
 		t.Errorf("compact fallback missing, got:\n%s", out)
 	}
 }
+
+func TestStopAfterGameToggleAndCancel(t *testing.T) {
+	sim := tcell.NewSimulationScreen("UTF-8")
+	if err := sim.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer sim.Fini()
+	sim.SetSize(100, 30)
+
+	ui := newWithScreen(sim, func() {}, false, false)
+	toggled := false
+	ui.SetStopToggle(func() bool {
+		toggled = !toggled
+		return toggled
+	})
+	ui.SetEngine("JHBR5", "jh85")
+	ui.SetGame(&csa.GameSummary{
+		ID:              "game-1",
+		ProtocolVersion: "v121_floodgate",
+		Players: [2]csa.PlayerInfo{
+			{Name: "jhbr2", Time: csa.TimeConfig{TimeUnit: time.Second, TotalTimeUnits: 300, IncrementUnits: 2}},
+			{Name: "opp", Time: csa.TimeConfig{TimeUnit: time.Second, TotalTimeUnits: 300, IncrementUnits: 2}},
+		},
+		MyColor: csa.Black, ToMove: csa.Black,
+	}, csa.Black)
+	ui.SetPosition(shogi.NewStartPosition(), "", "")
+
+	// Default title bar advertises the 'x' keybinding.
+	ui.render()
+	out := dumpScreen(sim)
+	if !strings.Contains(out, "x:stop after game") {
+		t.Fatalf("expected default title hint with x:stop after game:\n%s", out)
+	}
+
+	// Press 'x': schedules gentle stop and shows clear visual banner + log.
+	if quit := ui.handleEvent(tcell.NewEventKey(tcell.KeyRune, 'x', tcell.ModNone)); quit {
+		t.Fatal("pressing x must not quit immediately")
+	}
+	if !toggled {
+		t.Fatal("expected toggle callback to report active=true")
+	}
+	ui.render()
+	out = dumpScreen(sim)
+	for _, needle := range []string{
+		"STOP AFTER GAME (x:cancel)",
+		"state: playing [stop]",
+		"will gently stop after this game",
+	} {
+		if !strings.Contains(out, needle) {
+			t.Errorf("missing %q after pressing x:\n%s", needle, out)
+		}
+	}
+
+	// Press 'x' again: cancels gentle stop and restores normal UI.
+	if quit := ui.handleEvent(tcell.NewEventKey(tcell.KeyRune, 'x', tcell.ModNone)); quit {
+		t.Fatal("pressing x again must not quit")
+	}
+	if toggled {
+		t.Fatal("expected second toggle to restore active=false")
+	}
+	ui.render()
+	out = dumpScreen(sim)
+	if strings.Contains(out, "STOP AFTER GAME") {
+		t.Errorf("banner should be cleared after cancelling:\n%s", out)
+	}
+	if !strings.Contains(out, "state: playing") {
+		t.Errorf("expected normal playing state after cancelling:\n%s", out)
+	}
+	if !strings.Contains(out, "stop after game cancelled") {
+		t.Errorf("expected cancellation log line:\n%s", out)
+	}
+
+	// Once session has ended, pressing 'x' is ignored.
+	ui.SessionEnded(nil)
+	ui.handleEvent(tcell.NewEventKey(tcell.KeyRune, 'x', tcell.ModNone))
+	if toggled {
+		t.Fatal("pressing x after SessionEnded must be ignored")
+	}
+}

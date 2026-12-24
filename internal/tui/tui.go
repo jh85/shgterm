@@ -19,8 +19,18 @@ type TUI struct {
 	screen tcell.Screen
 	model  *Model
 
-	cancel context.CancelFunc
-	dirty  chan struct{}
+	cancel       context.CancelFunc
+	onToggleStop func() bool
+	dirty        chan struct{}
+}
+
+// SetStopToggle registers a callback invoked when the user presses 'x' to
+// toggle gentle stop after the current game. The callback should flip the
+// underlying stop state and return the resulting active flag.
+func (t *TUI) SetStopToggle(fn func() bool) {
+	t.model.mu.Lock()
+	t.onToggleStop = fn
+	t.model.mu.Unlock()
 }
 
 // New creates a TUI but does not yet take over the terminal. Call Run to
@@ -132,8 +142,11 @@ func (t *TUI) handleEvent(ev tcell.Event) bool {
 		case tcell.KeyHome:
 			t.setLogScroll(1 << 30)
 		default:
-			if e.Rune() == 'q' || e.Rune() == 'Q' {
+			switch e.Rune() {
+			case 'q', 'Q':
 				t.setConfirmQuit()
+			case 'x', 'X':
+				t.toggleStopAfterGame()
 			}
 		}
 	case *tcell.EventResize:
@@ -152,6 +165,39 @@ func (t *TUI) clearConfirmQuit() {
 	t.model.mu.Lock()
 	t.model.ConfirmingQuit = false
 	t.model.mu.Unlock()
+}
+
+func (t *TUI) toggleStopAfterGame() {
+	t.model.mu.Lock()
+	if t.model.SessionFinished {
+		t.model.mu.Unlock()
+		return
+	}
+	fn := t.onToggleStop
+	t.model.mu.Unlock()
+
+	var active bool
+	if fn != nil {
+		active = fn()
+	}
+
+	t.model.mu.Lock()
+	if fn == nil {
+		active = !t.model.StopAfterGame
+	}
+	t.model.StopAfterGame = active
+	inGame := t.model.Summary != nil && t.model.EndedResult == ""
+	t.model.mu.Unlock()
+
+	if active {
+		if inGame {
+			t.LogLine("warn", "stop scheduled: will gently stop after this game (press x again to cancel)")
+		} else {
+			t.LogLine("warn", "stop scheduled: stopping gently now…")
+		}
+	} else {
+		t.LogLine("info", "stop after game cancelled — continuing session")
+	}
 }
 
 func (t *TUI) scrollLog(delta int) {

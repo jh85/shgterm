@@ -72,6 +72,10 @@ type Model struct {
 	// ConfirmingQuit: true while waiting for the y/N response after 'q'.
 	ConfirmingQuit bool
 
+	// StopAfterGame: true when the user pressed 'x' to gently stop after any
+	// ongoing game completes (pressing 'x' again cancels it).
+	StopAfterGame bool
+
 	// Log ring (most-recent at tail).
 	LogRing []LogEntry
 	LogMax  int
