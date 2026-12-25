@@ -120,6 +120,14 @@ func TestFormatGoVariants(t *testing.T) {
 	if got := tc3.FormatGo(); got != "infinite" {
 		t.Fatalf("infinite: %q", got)
 	}
+	tc4 := TimeControl{BTime: 300000, WTime: 298000, BInc: 2000, WInc: 2000, Ponder: true}
+	if got := tc4.FormatGo(); got != "ponder btime 300000 wtime 298000 binc 2000 winc 2000" {
+		t.Fatalf("ponder increment form: %q", got)
+	}
+	tc5 := TimeControl{BTime: 60000, WTime: 60000, Byoyomi: 10000, Ponder: true}
+	if got := tc5.FormatGo(); got != "ponder btime 60000 wtime 60000 byoyomi 10000" {
+		t.Fatalf("ponder byoyomi form: %q", got)
+	}
 }
 
 func TestFormatPositionStartpos(t *testing.T) {

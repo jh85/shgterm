@@ -310,6 +310,10 @@ func (e *Engine) Gameover(result string) error {
 // Stop sends "stop". Engines reply with a final bestmove.
 func (e *Engine) Stop() error { return e.send("stop") }
 
+// PonderHit sends "ponderhit", converting an in-flight "go ponder" into a
+// normal timed search on the engine's own clock.
+func (e *Engine) PonderHit() error { return e.send("ponderhit") }
+
 // Quit sends "quit" and waits for the process to exit, or kills it after
 // QuitTimeout. Returns any exit error.
 func (e *Engine) Quit(ctx context.Context) error {

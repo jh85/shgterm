@@ -86,7 +86,7 @@ func TestClockDecrementsOnMoveEcho(t *testing.T) {
 	}
 	res := &gameResult{summary: summary}
 
-	done, err := awaitMoveOrEnd(context.Background(), client, pos, &usiMoves, res, &clock, time.Second, nullUI{})
+	done, _, _, err := awaitMoveOrEnd(context.Background(), client, nil, pos, &usiMoves, res, &clock, time.Second, nullUI{}, nil)
 	if err != nil {
 		t.Fatalf("awaitMoveOrEnd: %v", err)
 	}

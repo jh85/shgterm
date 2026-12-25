@@ -358,3 +358,25 @@ func (c *Config) ServerNames() []string {
 func (c *Config) IsFloodgateProtocol() bool {
 	return c.Server.ProtocolVersion == ProtocolV121Floodgate
 }
+
+// PonderEnabled reports whether USI pondering is enabled via USI_Ponder.
+func (c *Config) PonderEnabled() bool {
+	for _, name := range c.USI.Options.Order {
+		if strings.EqualFold(name, "USI_Ponder") {
+			opt := c.USI.Options.Map[name]
+			switch v := opt.Value.(type) {
+			case bool:
+				return v
+			case string:
+				return strings.EqualFold(strings.TrimSpace(v), "true") || strings.TrimSpace(v) == "1"
+			case int:
+				return v != 0
+			case int64:
+				return v != 0
+			case float64:
+				return v != 0
+			}
+		}
+	}
+	return false
+}

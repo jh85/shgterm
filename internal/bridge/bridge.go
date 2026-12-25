@@ -424,14 +424,26 @@ func playOneGame(ctx context.Context, opts Options, engine *usi.Engine, client *
 	// The clock for whoever is on move starts running now.
 	opts.UI.SetTurnTimer(colorToCSA(pos.Turn), time.Now())
 
+	ponderEnabled := opts.Config != nil && opts.Config.PonderEnabled()
+	var ponder ponderState
+	defer stopAndDrainPonder(engine, &ponder)
+	pendingPonderMove := ""
+	ponderHits, ponderMisses := 0, 0
+
 	// Main alternating loop.
 	for {
 		if pos.Turn == colorToShogi(summary.MyColor) {
-			// Our turn: ask the engine for a move. engineThink also
-			// watches the CSA stream for a game-end event so we don't
-			// miss e.g. #SENNICHITE/#DRAW arriving while the engine is
-			// still thinking.
-			decision, err := engineThink(ctx, engine, client, pos, usiMoves, summary, clock, opts.UI)
+			// Our turn: ask the engine for a move (or continue a ponder hit).
+			// engineThink also watches the CSA stream for a game-end event so
+			// we don't miss e.g. #SENNICHITE/#DRAW arriving while thinking.
+			var ponderCh <-chan usi.Event
+			var ponderInfo *usi.Info
+			if ponder.active {
+				ponderCh = ponder.ch
+				ponderInfo = ponder.lastInfo
+				ponder = ponderState{}
+			}
+			decision, err := engineThink(ctx, engine, client, pos, usiMoves, summary, clock, opts.UI, ponderCh, ponderInfo)
 			if err != nil {
 				return res, err
 			}
@@ -475,20 +487,76 @@ func playOneGame(ctx context.Context, opts Options, engine *usi.Engine, client *
 					if err := client.SendMove(csaLine, comment); err != nil {
 						return res, err
 					}
+					if ponderEnabled && decision.ponderMove != "" &&
+						decision.ponderMove != usi.BestMoveResign &&
+						decision.ponderMove != usi.BestMoveWin &&
+						decision.ponderMove != "none" {
+						pendingPonderMove = decision.ponderMove
+					} else {
+						pendingPonderMove = ""
+					}
 					// Apply locally on server echo — do nothing here.
 				}
 			}
 		}
 
 		// Await next event from server (our echo, opponent, or end).
-		done, err := awaitMoveOrEnd(ctx, client, pos, &usiMoves, &res, &clock, unit, opts.UI)
+		// While pondering, awaitMoveOrEnd also drains ponder info events and
+		// converts an opponent move into ponderhit or stop+drain immediately.
+		done, mover, lastUSI, err := awaitMoveOrEnd(ctx, client, engine, pos, &usiMoves, &res, &clock, unit, opts.UI, &ponder)
 		if err != nil {
+			stopAndDrainPonder(engine, &ponder)
 			return res, err
 		}
 		if done {
+			stopAndDrainPonder(engine, &ponder)
 			res.endedAt = time.Now()
 			_ = engine.Gameover(mapGameResultForEngine(res.result, summary.MyColor))
 			return res, nil
+		}
+
+		if mover == summary.MyColor {
+			// Our move was echoed and our clock now includes our increment.
+			// If we have a legal predicted reply <P>, launch `go ponder`.
+			if pendingPonderMove != "" && pos.Turn != colorToShogi(summary.MyColor) {
+				pm := pendingPonderMove
+				pendingPonderMove = ""
+				if parsed, perr := shogi.ParseUSIMove(pm); perr == nil {
+					checkPos := pos.Clone()
+					if aerr := checkPos.Apply(parsed); aerr == nil {
+						ponderMoves := make([]string, len(usiMoves)+1)
+						copy(ponderMoves, usiMoves)
+						ponderMoves[len(usiMoves)] = pm
+						tc := buildTimeControl(summary, clock)
+						tc.Ponder = true
+						posCmd := usi.FormatPosition(startSFENFromSummary(summary), ponderMoves)
+						ch, gerr := engine.Go(ctx, posCmd, tc)
+						if gerr != nil {
+							opts.Logger.Warn("start ponder %s failed: %v", pm, gerr)
+						} else {
+							ponder = ponderState{active: true, ponderMove: pm, ch: ch}
+						}
+					}
+				}
+			} else {
+				pendingPonderMove = ""
+			}
+		} else if ponder.active {
+			// Opponent's move arrived while we were pondering.
+			if lastUSI == ponder.ponderMove {
+				if err := engine.PonderHit(); err != nil {
+					opts.Logger.Warn("ponderhit failed: %v", err)
+					stopAndDrainPonder(engine, &ponder)
+				} else {
+					ponderHits++
+					opts.Logger.Info("ponder hit: %s (%d/%d)", lastUSI, ponderHits, ponderHits+ponderMisses)
+				}
+			} else {
+				expected := ponder.ponderMove
+				stopAndDrainPonder(engine, &ponder)
+				ponderMisses++
+				opts.Logger.Info("ponder miss: expected %s, got %s (%d/%d)", expected, lastUSI, ponderHits, ponderHits+ponderMisses)
+			}
 		}
 	}
 }
@@ -520,6 +588,42 @@ func waitForStart(ctx context.Context, client *csa.Client) (rejected bool, err e
 	}
 }
 
+// ponderState tracks an in-flight `go ponder` search between our move echo and
+// the opponent's reply (or game termination).
+type ponderState struct {
+	active     bool
+	ponderMove string
+	ch         <-chan usi.Event
+	lastInfo   *usi.Info
+}
+
+// stopAndDrainPonder sends "stop" and synchronously drains any in-flight ponder
+// channel until the aborted bestmove closes it (bounded by a 5s safety timer)
+// so no stale bestmove can ever leak into the next search or game.
+func stopAndDrainPonder(engine *usi.Engine, p *ponderState) {
+	if p == nil || !p.active {
+		return
+	}
+	ch := p.ch
+	*p = ponderState{}
+	_ = engine.Stop()
+	if ch == nil {
+		return
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
+		case <-timer.C:
+			return
+		}
+	}
+}
+
 // engineDecision is engineThink's result. When err == nil exactly one of
 // move / resign / declareWin / gameEnded is set. gameEnded signals that a
 // game-terminating CSA event (EventSpecialMove or EventResult) arrived
@@ -527,6 +631,7 @@ func waitForStart(ctx context.Context, client *csa.Client) (rejected bool, err e
 // should fold csaSpecialMove / csaResult into the gameResult.
 type engineDecision struct {
 	move       *shogi.Move
+	ponderMove string
 	resign     bool
 	declareWin bool
 	info       *usi.Info
@@ -537,10 +642,9 @@ type engineDecision struct {
 }
 
 // engineThink asks the engine for a move while also watching the CSA
-// stream for a game-end event. If the server sends SENNICHITE / a result
-// code / a connection close while we're waiting, we Stop() the engine,
-// drain its output, and return a gameEnded decision so the caller can
-// finalize the game cleanly (no SendMove race against StateWaitingGameSummary).
+// stream for a game-end event. When ponderCh != nil, it consumes the already
+// in-flight ponder channel (after the caller sent "ponderhit") instead of
+// issuing a new "go" command.
 //
 // USI "bestmove resign"/empty maps to resign=true; "bestmove win" maps to
 // declareWin=true (answered with CSA %KACHI).
@@ -553,12 +657,20 @@ func engineThink(
 	summary *csa.GameSummary,
 	clock [2]int64,
 	ui UI,
+	ponderCh <-chan usi.Event,
+	initialInfo *usi.Info,
 ) (engineDecision, error) {
-	positionCmd := usi.FormatPosition(startSFENFromSummary(summary), usiMoves)
-	tc := buildTimeControl(summary, clock)
-	ch, err := engine.Go(ctx, positionCmd, tc)
-	if err != nil {
-		return engineDecision{}, err
+	var ch <-chan usi.Event
+	if ponderCh != nil {
+		ch = ponderCh
+	} else {
+		positionCmd := usi.FormatPosition(startSFENFromSummary(summary), usiMoves)
+		tc := buildTimeControl(summary, clock)
+		var err error
+		ch, err = engine.Go(ctx, positionCmd, tc)
+		if err != nil {
+			return engineDecision{}, err
+		}
 	}
 	csaCh := client.Events()
 
@@ -570,7 +682,7 @@ func engineThink(
 		}
 	}
 
-	var lastInfo *usi.Info
+	lastInfo := initialInfo
 	for {
 		select {
 		case ev, ok := <-ch:
@@ -596,7 +708,7 @@ func engineThink(
 				if perr != nil {
 					return engineDecision{info: lastInfo}, fmt.Errorf("parse engine move %q: %w", ev.BestMove.Move, perr)
 				}
-				return engineDecision{move: &m, info: lastInfo}, nil
+				return engineDecision{move: &m, ponderMove: ev.BestMove.Ponder, info: lastInfo}, nil
 			}
 		case csaEv, ok := <-csaCh:
 			if !ok {
@@ -638,26 +750,43 @@ func engineThink(
 	}
 }
 
-// awaitMoveOrEnd blocks until a move echo or a game-ending event. When a
-// move arrives (ours or opponent's), it applies it to pos, appends USI
-// string, updates clock (in place via the pointer — the caller relies on
-// the mutation), and returns (false, nil). On game end returns (true, nil)
-// with res populated.
+// awaitMoveOrEnd blocks until a move echo or a game-ending event. While a
+// ponder search is active it also drains ponder info events so the engine's
+// event channel never fills up. When a move arrives (ours or opponent's), it
+// applies it to pos, appends USI string, updates clock, and returns
+// (false, mover, usiStr, nil). On game end returns (true, 0, "", nil).
 func awaitMoveOrEnd(
 	ctx context.Context,
 	client *csa.Client,
+	engine *usi.Engine,
 	pos *shogi.Position,
 	usiMoves *[]string,
 	res *gameResult,
 	clock *[2]int64,
 	unit time.Duration,
 	ui UI,
-) (bool, error) {
+	ponder *ponderState,
+) (bool, csa.PlayerColor, string, error) {
 	for {
+		var ponderCh <-chan usi.Event
+		if ponder != nil && ponder.active {
+			ponderCh = ponder.ch
+		}
 		select {
+		case pev, ok := <-ponderCh:
+			if !ok || pev.Error != nil || pev.BestMove != nil {
+				if ponder != nil {
+					*ponder = ponderState{}
+				}
+				continue
+			}
+			if pev.Info != nil {
+				ponder.lastInfo = pev.Info
+				ui.SetPV(*pev.Info)
+			}
 		case ev, ok := <-client.Events():
 			if !ok {
-				return true, errors.New("csa stream closed during game")
+				return true, 0, "", errors.New("csa stream closed during game")
 			}
 			switch ev.Kind {
 			case csa.EventMove:
@@ -665,11 +794,11 @@ func awaitMoveOrEnd(
 				base := stripTime(ev.Move)
 				m, err := pos.CSAToMove(base)
 				if err != nil {
-					return true, fmt.Errorf("csa→move: %w", err)
+					return true, 0, "", fmt.Errorf("csa→move: %w", err)
 				}
 				usiStr := m.FormatUSI()
 				if err := pos.Apply(m); err != nil {
-					return true, fmt.Errorf("apply move: %w", err)
+					return true, 0, "", fmt.Errorf("apply move: %w", err)
 				}
 				*usiMoves = append(*usiMoves, usiStr)
 				res.moveLines = append(res.moveLines, ev.Move)
@@ -685,22 +814,24 @@ func awaitMoveOrEnd(
 				ui.SetClock(clock[csa.Black], clock[csa.White], unit)
 				// Whose turn just started — its clock is now running.
 				ui.SetTurnTimer(colorToCSA(pos.Turn), time.Now())
-				return false, nil
+				return false, mover, usiStr, nil
 			case csa.EventSpecialMove:
+				stopAndDrainPonder(engine, ponder)
 				res.special = ev.Special
 				// terminator lines follow — append for kifu
 				res.moveLines = append(res.moveLines, ev.Special)
 			case csa.EventResult:
+				stopAndDrainPonder(engine, ponder)
 				res.result = ev.Result
 				ui.SetTurnTimer(0, time.Time{}) // stop the countdown
-				return true, nil
+				return true, 0, "", nil
 			case csa.EventError:
-				return true, ev.Err
+				return true, 0, "", ev.Err
 			case csa.EventClosed:
-				return true, errors.New("csa closed during game")
+				return true, 0, "", errors.New("csa closed during game")
 			}
 		case <-ctx.Done():
-			return true, ctx.Err()
+			return true, 0, "", ctx.Err()
 		}
 	}
 }

@@ -21,6 +21,8 @@ type TimeControl struct {
 	WInc int64
 	// Byoyomi (millisecond). Used only when BInc == WInc == 0.
 	Byoyomi int64
+	// Ponder emits "go ponder ..." instead of "go ...".
+	Ponder bool
 	// Infinite forces "go infinite" (ignores the numbers). Used rarely.
 	Infinite bool
 }
@@ -30,7 +32,11 @@ func (t TimeControl) FormatGo() string {
 	if t.Infinite {
 		return "infinite"
 	}
-	head := fmt.Sprintf("btime %d wtime %d", t.BTime, t.WTime)
+	prefix := ""
+	if t.Ponder {
+		prefix = "ponder "
+	}
+	head := fmt.Sprintf("%sbtime %d wtime %d", prefix, t.BTime, t.WTime)
 	if t.BInc != 0 || t.WInc != 0 {
 		return head + fmt.Sprintf(" binc %d winc %d", t.BInc, t.WInc)
 	}
